@@ -35,10 +35,9 @@ func NewJobManager() *JobManager {
 
 // StartJob starts pipeline in background. timeoutSeconds <=0 means no timeout.
 func (m *JobManager) StartJob(inCount, valWorkers, transWorkers int, timeoutSeconds int) (string, error) {
-	// generate job id (simple)
 	id := fmt.Sprintf("%d", time.Now().UnixNano())
-
 	now := time.Now()
+
 	job := models.Job{
 		ID:           id,
 		Status:       "running",
@@ -65,28 +64,29 @@ func (m *JobManager) StartJob(inCount, valWorkers, transWorkers int, timeoutSeco
 	m.jobs[id] = entry
 	m.mu.Unlock()
 
-	// run pipeline in background
+	// Run pipeline asynchronously
 	go func() {
 		res, errs, prog := pipeline.StartPipeline(ctx, inCount, valWorkers, transWorkers)
 
 		entry.mu.Lock()
+		defer entry.mu.Unlock()
+
 		entry.Progress = prog
 		entry.Errors = errs
 
-		// update job status
 		now := time.Now()
 		entry.Job.FinishedAt = &now
-		if ctx.Err() == context.Canceled {
+
+		switch ctx.Err() {
+		case context.Canceled:
 			entry.Job.Status = "cancelled"
-		} else if ctx.Err() == context.DeadlineExceeded {
+		case context.DeadlineExceeded:
 			entry.Job.Status = "timed_out"
-		} else {
+		default:
 			entry.Job.Status = "completed"
 		}
-		entry.mu.Unlock()
 
-		// here you could persist job result / errors to DB
-		_ = res
+		_ = res // placeholder: persist result if needed
 	}()
 
 	return id, nil
@@ -100,12 +100,13 @@ func (m *JobManager) CancelJob(id string) error {
 	if !ok {
 		return fmt.Errorf("job not found")
 	}
-	// call cancel
+
 	entry.cancel()
-	// update status immediately
+
 	entry.mu.Lock()
 	entry.Job.Status = "cancelled"
 	entry.mu.Unlock()
+
 	return nil
 }
 
@@ -117,7 +118,22 @@ func (m *JobManager) GetJobSnapshot(id string) (models.Job, models.Progress, []m
 	if !ok {
 		return models.Job{}, models.Progress{}, nil, fmt.Errorf("job not found")
 	}
+
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	return entry.Job, entry.Progress, append([]models.RecordError(nil), entry.Errors...), nil
+}
+
+// ListJobs safely returns all job summaries
+func (m *JobManager) ListJobs() []models.Job {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	list := make([]models.Job, 0, len(m.jobs))
+	for _, entry := range m.jobs {
+		entry.mu.Lock()
+		list = append(list, entry.Job)
+		entry.mu.Unlock()
+	}
+	return list
 }
